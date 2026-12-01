@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "rapid-xml"
-version = "0.2.5"
+version = "0.2.6"
 dependencies = [
  "btoi",
  "bytemuck",

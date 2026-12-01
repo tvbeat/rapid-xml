@@ -1,4 +1,4 @@
-## Unreleased
+## 0.2.6
 
  * Replaced `slice-deque` (unmaintained, RUSTSEC-2021-0047) with a small aligned buffer.
  * The parser no longer reads into uninitialized memory.

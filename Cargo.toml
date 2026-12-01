@@ -1,6 +1,6 @@
 [package]
 name = "rapid-xml"
-version = "0.2.5"
+version = "0.2.6"
 authors = ["Michal Srb <michalsrb@gmail.com>"]
 edition = "2024"
 rust-version = "1.87"
