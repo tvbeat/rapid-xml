@@ -6,7 +6,7 @@ use std::io::Read;
 use std::marker::PhantomData;
 
 #[doc(hidden)]
-pub use paste::item as paste_item;
+pub use pastey::paste as paste_item;
 use serde::de::DeserializeOwned;
 use tuple_utils::Prepend;
 
@@ -533,7 +533,7 @@ macro_rules! xml_path_type {
     // monomorphization of the const generics struct.
     //
     // The generated structs are hidden inside a generated module to reduce chance of name
-    // collisions. We use the `paste` crate to create names for the module and the structs
+    // collisions. We use the `pastey` crate to create names for the module and the structs
     // by concatenating the given type name with extra suffix.
     // The module ends up named "<type_name>__rapid_xml_generated_matchers", the structs inside end
     // up named "<Struct>Matcher<Suffix>", where `Struct` is the structure that the tag will be
