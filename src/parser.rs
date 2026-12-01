@@ -142,280 +142,282 @@ fn classify_fallback(input: &[u8], chars: &mut Vec<u8>, positions: &mut Vec<usiz
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "ssse3")]
 unsafe fn classify_ssse3(input: &[u8], chars: &mut Vec<u8>, positions: &mut Vec<usize>) {
-    // SIMD classification using two `pshufb` instructions (`_mm_shuffle_epi8` intrinsic) that match
-    // the high and low nibble of the byte. Combining that together we get a non-zero value for every
-    // of the matched characters.
-    //
-    // There are many ways to classify characters using SIMD. This page provides description of
-    // several: http://0x80.pl/articles/simd-byte-lookup.html
-    //
-    // We are using custom algorithm similar to the "Universal" one described on the page linked
-    // above. The key difference is that we not only need to get bytemask/bitmask marking the
-    // characters we are looking for, but also classify them into groups.
-    //
-    // The key to this is the `pshufb` instruction, which uses the bottom 4 bits of each byte in the
-    // SIMD register to index into another SIMD register and writes those to the output register.
-    // We can do this twice, once for the lower 4 bits and second times for the higher 4 bits.
-    //
-    // We can write ASCII table in 16 x 16 table, having the high 4 bits index columns and low 4
-    // bits index the rows. One `pshufb` instruction basically assigns a byte to a column and
-    // another to a row. We can strategically set bits in this byte such that when we AND them
-    // together we will have some bits set only in the characters we care about.
-    //
-    // This in general allows to classify up to 8 groups (8 bits in byte), but we manage to use it
-    // for 9 groups, because one group sits exactly in place where other two groups cross.
-    //
-    //     hi / lo
-    //                   groups                                      characters
-    //         +--------------------------------         +--------------------------------
-    //         | 0 1 2 3 4 5 6 7 8 9 a b c d e f         | 0 1 2 3 4 5 6 7 8 9 a b c d e f
-    //       --+--------------------------------       --+--------------------------------        legend:
-    //       0 | . . . . . . . . . A A . . A . .       0 | . . . . . . . . . S S . . S . .        S = whitespace
-    //       1 | . . . . . . . . . . . . . . . .       1 | . . . . . . . . . . . . . . . .        U = possible Utf-8 character
-    //       2 | B B B . . . C C . . . . . . . D       2 | S ! " . . . & ' . . . . . . . /
-    //       3 | . . . . . . . . . . . . E E E F       3 | . . . . . . . . . . . . < = > ?
-    //       4 | . . . . . . . . . . . . . . . .       4 | . . . . . . . . . . . . . . . .
-    //       5 | . . . . . . . . . . . . . . . .       5 | . . . . . . . . . . . . . . . .
-    //       6 | . . . . . . . . . . . . . . . .       6 | . . . . . . . . . . . . . . . .
-    //       7 | . . . . . . . . . . . . . . . .       7 | . . . . . . . . . . . . . . . .
-    //       8 | G G G G G G G G G G G G G G G G       8 | U U U U U U U U U U U U U U U U
-    //       9 | G G G G G G G G G G G G G G G G       9 | U U U U U U U U U U U U U U U U
-    //       a | G G G G G G G G G G G G G G G G       a | U U U U U U U U U U U U U U U U
-    //       b | G G G G G G G G G G G G G G G G       b | U U U U U U U U U U U U U U U U
-    //       c | G G G G G G G G G G G G G G G G       c | U U U U U U U U U U U U U U U U
-    //       d | G G G G G G G G G G G G G G G G       d | U U U U U U U U U U U U U U U U
-    //       e | G G G G G G G G G G G G G G G G       e | U U U U U U U U U U U U U U U U
-    //       f | G G G G G G G G G G G G G G G G       f | U U U U U U U U U U U U U U U U
-    //
-    // After that we perform a serie of byte-wise operations on the SIMD vector of characters, that
-    // put the values for all control characters in 0-15 range. Part of that is XOR of the
-    // character values with the group values. So the bits selected for each group matter!
-    //
-    // Then we extract a bitmask into u64, where each bit represents whether given position in block
-    // of characters contains a control character. We shift this and OR it with itself to also
-    // select every character following a control character.
-    //
-    // Then for every bit that is set we save the control character value and position to the
-    // provided vectors.
+    unsafe {
+        // SIMD classification using two `pshufb` instructions (`_mm_shuffle_epi8` intrinsic) that match
+        // the high and low nibble of the byte. Combining that together we get a non-zero value for every
+        // of the matched characters.
+        //
+        // There are many ways to classify characters using SIMD. This page provides description of
+        // several: http://0x80.pl/articles/simd-byte-lookup.html
+        //
+        // We are using custom algorithm similar to the "Universal" one described on the page linked
+        // above. The key difference is that we not only need to get bytemask/bitmask marking the
+        // characters we are looking for, but also classify them into groups.
+        //
+        // The key to this is the `pshufb` instruction, which uses the bottom 4 bits of each byte in the
+        // SIMD register to index into another SIMD register and writes those to the output register.
+        // We can do this twice, once for the lower 4 bits and second times for the higher 4 bits.
+        //
+        // We can write ASCII table in 16 x 16 table, having the high 4 bits index columns and low 4
+        // bits index the rows. One `pshufb` instruction basically assigns a byte to a column and
+        // another to a row. We can strategically set bits in this byte such that when we AND them
+        // together we will have some bits set only in the characters we care about.
+        //
+        // This in general allows to classify up to 8 groups (8 bits in byte), but we manage to use it
+        // for 9 groups, because one group sits exactly in place where other two groups cross.
+        //
+        //     hi / lo
+        //                   groups                                      characters
+        //         +--------------------------------         +--------------------------------
+        //         | 0 1 2 3 4 5 6 7 8 9 a b c d e f         | 0 1 2 3 4 5 6 7 8 9 a b c d e f
+        //       --+--------------------------------       --+--------------------------------        legend:
+        //       0 | . . . . . . . . . A A . . A . .       0 | . . . . . . . . . S S . . S . .        S = whitespace
+        //       1 | . . . . . . . . . . . . . . . .       1 | . . . . . . . . . . . . . . . .        U = possible Utf-8 character
+        //       2 | B B B . . . C C . . . . . . . D       2 | S ! " . . . & ' . . . . . . . /
+        //       3 | . . . . . . . . . . . . E E E F       3 | . . . . . . . . . . . . < = > ?
+        //       4 | . . . . . . . . . . . . . . . .       4 | . . . . . . . . . . . . . . . .
+        //       5 | . . . . . . . . . . . . . . . .       5 | . . . . . . . . . . . . . . . .
+        //       6 | . . . . . . . . . . . . . . . .       6 | . . . . . . . . . . . . . . . .
+        //       7 | . . . . . . . . . . . . . . . .       7 | . . . . . . . . . . . . . . . .
+        //       8 | G G G G G G G G G G G G G G G G       8 | U U U U U U U U U U U U U U U U
+        //       9 | G G G G G G G G G G G G G G G G       9 | U U U U U U U U U U U U U U U U
+        //       a | G G G G G G G G G G G G G G G G       a | U U U U U U U U U U U U U U U U
+        //       b | G G G G G G G G G G G G G G G G       b | U U U U U U U U U U U U U U U U
+        //       c | G G G G G G G G G G G G G G G G       c | U U U U U U U U U U U U U U U U
+        //       d | G G G G G G G G G G G G G G G G       d | U U U U U U U U U U U U U U U U
+        //       e | G G G G G G G G G G G G G G G G       e | U U U U U U U U U U U U U U U U
+        //       f | G G G G G G G G G G G G G G G G       f | U U U U U U U U U U U U U U U U
+        //
+        // After that we perform a serie of byte-wise operations on the SIMD vector of characters, that
+        // put the values for all control characters in 0-15 range. Part of that is XOR of the
+        // character values with the group values. So the bits selected for each group matter!
+        //
+        // Then we extract a bitmask into u64, where each bit represents whether given position in block
+        // of characters contains a control character. We shift this and OR it with itself to also
+        // select every character following a control character.
+        //
+        // Then for every bit that is set we save the control character value and position to the
+        // provided vectors.
 
-    // Group constants must be a single bit each, they are carefully selected such that we can later
-    // use add their value to the character's ascii code to make the last 4 bits unique.
-    const NOTHING: i8 = 0;
-    const GROUP_A: i8 = 0x10;
-    const GROUP_B: i8 = 0x20;
-    const GROUP_C: i8 = 0x02;
-    const GROUP_D: i8 = 0x06; // We ran out of bits, but this one may use GROUP_C|GROUP_F, because it sits exactly in position where they cross.
-    const GROUP_E: i8 = 0x40;
-    const GROUP_F: i8 = 0x04;
-    const GROUP_G: i8 = 0x08;
+        // Group constants must be a single bit each, they are carefully selected such that we can later
+        // use add their value to the character's ascii code to make the last 4 bits unique.
+        const NOTHING: i8 = 0;
+        const GROUP_A: i8 = 0x10;
+        const GROUP_B: i8 = 0x20;
+        const GROUP_C: i8 = 0x02;
+        const GROUP_D: i8 = 0x06; // We ran out of bits, but this one may use GROUP_C|GROUP_F, because it sits exactly in position where they cross.
+        const GROUP_E: i8 = 0x40;
+        const GROUP_F: i8 = 0x04;
+        const GROUP_G: i8 = 0x08;
 
-    // First we load some constants into registers. These are used repeatedly in the following loop
-    // and should stay in registers until the end.
-    let lo_nibbles_lookup = _mm_setr_epi8(
-        /* column 0 */ GROUP_G | GROUP_B,
-        /* column 1 */ GROUP_G | GROUP_B,
-        /* column 2 */ GROUP_G | GROUP_B,
-        /* column 3 */ GROUP_G,
-        /* column 4 */ GROUP_G,
-        /* column 5 */ GROUP_G,
-        /* column 6 */ GROUP_G | GROUP_C,
-        /* column 7 */ GROUP_G | GROUP_C,
-        /* column 8 */ GROUP_G,
-        /* column 9 */ GROUP_G | GROUP_A,
-        /* column a */ GROUP_G | GROUP_A,
-        /* column b */ GROUP_G,
-        /* column c */ GROUP_G | GROUP_E,
-        /* column d */ GROUP_G | GROUP_A | GROUP_E,
-        /* column e */ GROUP_G | GROUP_E,
-        /* column f */ GROUP_G | GROUP_D | GROUP_F,
-    );
+        // First we load some constants into registers. These are used repeatedly in the following loop
+        // and should stay in registers until the end.
+        let lo_nibbles_lookup = _mm_setr_epi8(
+            /* column 0 */ GROUP_G | GROUP_B,
+            /* column 1 */ GROUP_G | GROUP_B,
+            /* column 2 */ GROUP_G | GROUP_B,
+            /* column 3 */ GROUP_G,
+            /* column 4 */ GROUP_G,
+            /* column 5 */ GROUP_G,
+            /* column 6 */ GROUP_G | GROUP_C,
+            /* column 7 */ GROUP_G | GROUP_C,
+            /* column 8 */ GROUP_G,
+            /* column 9 */ GROUP_G | GROUP_A,
+            /* column a */ GROUP_G | GROUP_A,
+            /* column b */ GROUP_G,
+            /* column c */ GROUP_G | GROUP_E,
+            /* column d */ GROUP_G | GROUP_A | GROUP_E,
+            /* column e */ GROUP_G | GROUP_E,
+            /* column f */ GROUP_G | GROUP_D | GROUP_F,
+        );
 
-    let hi_nibbles_lookup = _mm_setr_epi8(
-        /* row 0 */ GROUP_A,
-        /* row 1 */ NOTHING,
-        /* row 2 */ GROUP_B | GROUP_C | GROUP_D,
-        /* row 3 */ GROUP_E | GROUP_F,
-        /* row 4 */ NOTHING,
-        /* row 5 */ NOTHING,
-        /* row 6 */ NOTHING,
-        /* row 7 */ NOTHING,
-        /* row 8 */ GROUP_G,
-        /* row 9 */ GROUP_G,
-        /* row a */ GROUP_G,
-        /* row b */ GROUP_G,
-        /* row c */ GROUP_G,
-        /* row d */ GROUP_G,
-        /* row e */ GROUP_G,
-        /* row f */ GROUP_G,
-    );
+        let hi_nibbles_lookup = _mm_setr_epi8(
+            /* row 0 */ GROUP_A,
+            /* row 1 */ NOTHING,
+            /* row 2 */ GROUP_B | GROUP_C | GROUP_D,
+            /* row 3 */ GROUP_E | GROUP_F,
+            /* row 4 */ NOTHING,
+            /* row 5 */ NOTHING,
+            /* row 6 */ NOTHING,
+            /* row 7 */ NOTHING,
+            /* row 8 */ GROUP_G,
+            /* row 9 */ GROUP_G,
+            /* row a */ GROUP_G,
+            /* row b */ GROUP_G,
+            /* row c */ GROUP_G,
+            /* row d */ GROUP_G,
+            /* row e */ GROUP_G,
+            /* row f */ GROUP_G,
+        );
 
-    let vec_x00 = _mm_set1_epi8(0x00);
-    let vec_x0f = _mm_set1_epi8(0x0f);
-    let vec_x20 = _mm_set1_epi8(0x20);
-    let vec_x80 = _mm_set1_epi8(-128);
+        let vec_x00 = _mm_set1_epi8(0x00);
+        let vec_x0f = _mm_set1_epi8(0x0f);
+        let vec_x20 = _mm_set1_epi8(0x20);
+        let vec_x80 = _mm_set1_epi8(-128);
 
-    let compact_lookup = _mm_setr_epi8(
-        /* 0 */ CH_WHITESPACE as i8,
-        /* 1 */ CH_EXCL_QUEST_MARK as i8,
-        /* 2 */ CH_DOUBLE_QUOTE as i8,
-        /* 3 */ -1, // Should not be present
-        /* 4 */ CH_OTHER_AMPERSAND as i8,
-        /* 5 */ CH_SINGLE_QUOTE as i8,
-        /* 6 */ -1, // Should not be present
-        /* 7 */ -1, // Should not be present
-        /* 8 */ CH_OTHER_UTF8 as i8,
-        /* 9 */ CH_SLASH as i8,
-        /* a */ -1, // Should not be present
-        /* b */ CH_EXCL_QUEST_MARK as i8,
-        /* c */ CH_LESS_THAN as i8,
-        /* d */ CH_EQUAL as i8,
-        /* e */ CH_GREATER_THAN as i8,
-        /* f */ CH_OTHER as i8, // This doesn't actually matter because whitespaces have the highest bit set and that's why it is mapped to 0, not because of this.
-    );
+        let compact_lookup = _mm_setr_epi8(
+            /* 0 */ CH_WHITESPACE as i8,
+            /* 1 */ CH_EXCL_QUEST_MARK as i8,
+            /* 2 */ CH_DOUBLE_QUOTE as i8,
+            /* 3 */ -1, // Should not be present
+            /* 4 */ CH_OTHER_AMPERSAND as i8,
+            /* 5 */ CH_SINGLE_QUOTE as i8,
+            /* 6 */ -1, // Should not be present
+            /* 7 */ -1, // Should not be present
+            /* 8 */ CH_OTHER_UTF8 as i8,
+            /* 9 */ CH_SLASH as i8,
+            /* a */ -1, // Should not be present
+            /* b */ CH_EXCL_QUEST_MARK as i8,
+            /* c */ CH_LESS_THAN as i8,
+            /* d */ CH_EQUAL as i8,
+            /* e */ CH_GREATER_THAN as i8,
+            /* f */ CH_OTHER as i8, // This doesn't actually matter because whitespaces have the highest bit set and that's why it is mapped to 0, not because of this.
+        );
 
-    // Get the `input` as raw pointers and assert that both start and end are aligned to `BLOCK_SIZE`
-    let mut ptr = input.as_ptr();
-    let end = input.as_ptr().add(input.len());
-    debug_assert!(ptr as usize % BLOCK_SIZE == 0);
-    debug_assert!(end as usize % BLOCK_SIZE == 0);
+        // Get the `input` as raw pointers and assert that both start and end are aligned to `BLOCK_SIZE`
+        let mut ptr = input.as_ptr();
+        let end = input.as_ptr().add(input.len());
+        debug_assert!(ptr as usize % BLOCK_SIZE == 0);
+        debug_assert!(end as usize % BLOCK_SIZE == 0);
 
-    let mut offset = 0;
+        let mut offset = 0;
 
-    // This is our piece of memory on stack into which we can do aligned stores and then read back
-    // using non-simd code.
-    #[repr(align(64))]
-    struct ScratchPad([u8; BLOCK_SIZE]);
-    let mut scratchpad = ScratchPad([0; 64]);
+        // This is our piece of memory on stack into which we can do aligned stores and then read back
+        // using non-simd code.
+        #[repr(align(64))]
+        struct ScratchPad([u8; BLOCK_SIZE]);
+        let mut scratchpad = ScratchPad([0; 64]);
 
-    // We don't want to keep state between runs of the classifier, so here we just assume that the
-    // previous block ended in a control character, so we should emit OTHER_CHAR if we don't begin
-    // with control character. If it is not true, we will have two OTHER_CHARs in a row, which is
-    // not a big deal, the state machine can handle that.
-    let mut prev_mask = 1u64 << 63;
+        // We don't want to keep state between runs of the classifier, so here we just assume that the
+        // previous block ended in a control character, so we should emit OTHER_CHAR if we don't begin
+        // with control character. If it is not true, we will have two OTHER_CHARs in a row, which is
+        // not a big deal, the state machine can handle that.
+        let mut prev_mask = 1u64 << 63;
 
-    // Here is the main loop. We iterate in BLOCK_SIZE blocks.
-    while ptr < end {
-        // This function handles one SIMD vector within the block. In here we are dealing with sse2,
-        // so SIMD vector is 16 bytes, while BLOCK_SIZE is 64 bytes. So this function will be called
-        // 4 times.
-        let load_vec = |ptr: *const u8, out: *mut u8| -> u64 {
-            // Load input from memory to SIMD register
-            //
-            //   Example: input = ['A', '\t', '\n', '\r', ' ', '!', '"', '\'', '/', '<', '=', '>', '?', '\xea', ..]
-            //    in hex: input = [41, 09, 0a, 0d, 20, 21, 22, 26, 27, 2f, 3c, 3d, 3e, 3f, ea, ..]
-            let input = _mm_load_si128(ptr as *const __m128i); // TODO: Stream load could be good, but it is not available in rust. :-(
+        // Here is the main loop. We iterate in BLOCK_SIZE blocks.
+        while ptr < end {
+            // This function handles one SIMD vector within the block. In here we are dealing with sse2,
+            // so SIMD vector is 16 bytes, while BLOCK_SIZE is 64 bytes. So this function will be called
+            // 4 times.
+            let load_vec = |ptr: *const u8, out: *mut u8| -> u64 {
+                // Load input from memory to SIMD register
+                //
+                //   Example: input = ['A', '\t', '\n', '\r', ' ', '!', '"', '\'', '/', '<', '=', '>', '?', '\xea', ..]
+                //    in hex: input = [41, 09, 0a, 0d, 20, 21, 22, 26, 27, 2f, 3c, 3d, 3e, 3f, ea, ..]
+                let input = _mm_load_si128(ptr as *const __m128i); // TODO: Stream load could be good, but it is not available in rust. :-(
 
-            // Map characters into groups using two shuffles
-            //
-            //   Example: groups = [00, 10, 10, 10, 20, 20, 20, 02, 02, 06, 40, 40, 40, 04, 08, ...]
-            let lo_nibbles = _mm_and_si128(input, vec_x0f);
-            let hi_nibbles = _mm_and_si128(_mm_srli_epi16(input, 4), vec_x0f);
-            let lo_translated = _mm_shuffle_epi8(lo_nibbles_lookup, lo_nibbles);
-            let hi_translated = _mm_shuffle_epi8(hi_nibbles_lookup, hi_nibbles);
-            let groups = _mm_and_si128(lo_translated, hi_translated);
+                // Map characters into groups using two shuffles
+                //
+                //   Example: groups = [00, 10, 10, 10, 20, 20, 20, 02, 02, 06, 40, 40, 40, 04, 08, ...]
+                let lo_nibbles = _mm_and_si128(input, vec_x0f);
+                let hi_nibbles = _mm_and_si128(_mm_srli_epi16(input, 4), vec_x0f);
+                let lo_translated = _mm_shuffle_epi8(lo_nibbles_lookup, lo_nibbles);
+                let hi_translated = _mm_shuffle_epi8(hi_nibbles_lookup, hi_nibbles);
+                let groups = _mm_and_si128(lo_translated, hi_translated);
 
-            // Test for zeroes (i.e. the "other" characters)
-            //
-            //   Example: mask = [ff, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, ...]
-            let mask = _mm_cmpeq_epi8(groups, vec_x00);
+                // Test for zeroes (i.e. the "other" characters)
+                //
+                //   Example: mask = [ff, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, 00, ...]
+                let mask = _mm_cmpeq_epi8(groups, vec_x00);
 
-            // Squash all characters above 0x80 to 0x80 (Utf-8 characters)
-            //
-            //   Example: input = [41, 09, 0a, 0d, 20, 21, 22, 26, 27, 2f, 3c, 3d, 3e, 3f, 80, ..]
-            let input = _mm_min_epu8(input, vec_x80);
+                // Squash all characters above 0x80 to 0x80 (Utf-8 characters)
+                //
+                //   Example: input = [41, 09, 0a, 0d, 20, 21, 22, 26, 27, 2f, 3c, 3d, 3e, 3f, 80, ..]
+                let input = _mm_min_epu8(input, vec_x80);
 
-            // Turn all non-matched characters to 0xff
-            //
-            //   Example: input = [ff, 09, 0a, 0d, 20, 21, 22, 26, 27, 2f, 3c, 3d, 3e, 3f, 80, ..]
-            let input = _mm_or_si128(input, mask);
+                // Turn all non-matched characters to 0xff
+                //
+                //   Example: input = [ff, 09, 0a, 0d, 20, 21, 22, 26, 27, 2f, 3c, 3d, 3e, 3f, 80, ..]
+                let input = _mm_or_si128(input, mask);
 
-            // Squash all characters <= 0x20 to 0 (now whitespace characters only) using saturating
-            // subtraction.
-            //
-            //   Example: input = [df, 00, 00, 00, 00, 01, 02, 06, 07, 0f, 1c, 1d, 1e, 1f, 60, ..]
-            let input = _mm_subs_epu8(input, vec_x20);
+                // Squash all characters <= 0x20 to 0 (now whitespace characters only) using saturating
+                // subtraction.
+                //
+                //   Example: input = [df, 00, 00, 00, 00, 01, 02, 06, 07, 0f, 1c, 1d, 1e, 1f, 60, ..]
+                let input = _mm_subs_epu8(input, vec_x20);
 
-            // Xor groups into the input. Thanks to carefully selected group numbers, this will
-            // make sure that every character of interest gets unique last 4 bits.
-            //
-            //   Example: input = [df, 10, 10, 10, 20, 21, 22, 04, 05, 09, 5c, 5d, 5e, 1b, 68, ..]
-            //     Only last 4 bits really matter, unless the highest bit is set
-            //                    [df, _0, _0, _0, _0, _1, _2, _4, _5, _9, _c, _d, _e, _b, _8, ..]
-            let input = _mm_xor_si128(input, groups);
+                // Xor groups into the input. Thanks to carefully selected group numbers, this will
+                // make sure that every character of interest gets unique last 4 bits.
+                //
+                //   Example: input = [df, 10, 10, 10, 20, 21, 22, 04, 05, 09, 5c, 5d, 5e, 1b, 68, ..]
+                //     Only last 4 bits really matter, unless the highest bit is set
+                //                    [df, _0, _0, _0, _0, _1, _2, _4, _5, _9, _c, _d, _e, _b, _8, ..]
+                let input = _mm_xor_si128(input, groups);
 
-            // Now we have unique last 4 bits and the highest bit is not set for any but CH_OTHER.
-            // We use another shuffle to map these values (which are all over the place in the 0..F
-            // range) into a compacted list.
-            // Note that we even have distinct value for '!' and '?', but we map them into the same
-            // value here to save space in the DFA.
-            //
-            //   Example: input = [00, 01, 01, 01, 01, 02, 03, 04, 06, 07, 08, 09, 02, 0a, ..]
-            let input = _mm_shuffle_epi8(compact_lookup, input);
+                // Now we have unique last 4 bits and the highest bit is not set for any but CH_OTHER.
+                // We use another shuffle to map these values (which are all over the place in the 0..F
+                // range) into a compacted list.
+                // Note that we even have distinct value for '!' and '?', but we map them into the same
+                // value here to save space in the DFA.
+                //
+                //   Example: input = [00, 01, 01, 01, 01, 02, 03, 04, 06, 07, 08, 09, 02, 0a, ..]
+                let input = _mm_shuffle_epi8(compact_lookup, input);
 
-            // Store it to our properly aligned scratchpad
-            _mm_store_si128(out as *mut __m128i, input);
+                // Store it to our properly aligned scratchpad
+                _mm_store_si128(out as *mut __m128i, input);
 
-            // Return the mask as bit mask
-            (_mm_movemask_epi8(mask) as u16) as u64
-        };
+                // Return the mask as bit mask
+                (_mm_movemask_epi8(mask) as u16) as u64
+            };
 
-        // We load the block as 4x SSE2 vector and combine the bits of the mask into one u64 mask
-        let mask_a = load_vec(ptr,         &mut scratchpad.0[0]  as *mut u8);
-        let mask_b = load_vec(ptr.add(16), &mut scratchpad.0[16] as *mut u8);
-        let mask_c = load_vec(ptr.add(32), &mut scratchpad.0[32] as *mut u8);
-        let mask_d = load_vec(ptr.add(48), &mut scratchpad.0[48] as *mut u8);
+            // We load the block as 4x SSE2 vector and combine the bits of the mask into one u64 mask
+            let mask_a = load_vec(ptr,         &mut scratchpad.0[0]  as *mut u8);
+            let mask_b = load_vec(ptr.add(16), &mut scratchpad.0[16] as *mut u8);
+            let mask_c = load_vec(ptr.add(32), &mut scratchpad.0[32] as *mut u8);
+            let mask_d = load_vec(ptr.add(48), &mut scratchpad.0[48] as *mut u8);
 
-        let mut mask = !(mask_a | (mask_b << 16) | (mask_c << 32) | (mask_d << 48));
+            let mut mask = !(mask_a | (mask_b << 16) | (mask_c << 32) | (mask_d << 48));
 
-        // Shift the mask such that we take one non-control character after each block of control
-        // characters. Remember the mask for next iteration.
-        let tmp = mask;
-        mask = mask | (mask << 1) | (prev_mask >> 63);
-        prev_mask = tmp;
+            // Shift the mask such that we take one non-control character after each block of control
+            // characters. Remember the mask for next iteration.
+            let tmp = mask;
+            mask = mask | (mask << 1) | (prev_mask >> 63);
+            prev_mask = tmp;
 
-        // If we found any control characters in this block
-        if mask != 0 {
-            let count = mask.count_ones() as usize;
+            // If we found any control characters in this block
+            if mask != 0 {
+                let count = mask.count_ones() as usize;
 
-            // Reserve enough space in case the whole block was filled with control characters
-            chars.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
-            positions.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
-            let mut chars_ptr = chars.as_mut_ptr().add(chars.len());
-            let mut positions_ptr = positions.as_mut_ptr().add(positions.len());
+                // Reserve enough space in case the whole block was filled with control characters
+                chars.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
+                positions.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
+                let mut chars_ptr = chars.as_mut_ptr().add(chars.len());
+                let mut positions_ptr = positions.as_mut_ptr().add(positions.len());
 
-            // Write them out.
-            'outer: loop {
-                // To reduce the amount of conditional jumps, we always write out the next 4
-                // characters, even if there is less than 4 characters left. In that case, some of
-                // them are incorrect, but they will be ignored because at the end we set the length
-                // to the actual total amount of found characters.
+                // Write them out.
+                'outer: loop {
+                    // To reduce the amount of conditional jumps, we always write out the next 4
+                    // characters, even if there is less than 4 characters left. In that case, some of
+                    // them are incorrect, but they will be ignored because at the end we set the length
+                    // to the actual total amount of found characters.
 
-                // TODO: Verify that this is unrolled
-                // TODO: Fine-tune the amount of repetitions
-                for _ in 0..4 {
-                    let index = mask.trailing_zeros() as usize;
+                    // TODO: Verify that this is unrolled
+                    // TODO: Fine-tune the amount of repetitions
+                    for _ in 0..4 {
+                        let index = mask.trailing_zeros() as usize;
 
-                    let ch = *scratchpad.0.get_unchecked(index); // Safety: u64 has max 63 trailing zeroes, so that will never overflow
-                    let pos = index + offset;
+                        let ch = *scratchpad.0.get_unchecked(index); // Safety: u64 has max 63 trailing zeroes, so that will never overflow
+                        let pos = index + offset;
 
-                    *chars_ptr = ch;
-                    chars_ptr = chars_ptr.add(1);
-                    *positions_ptr = pos;
-                    positions_ptr = positions_ptr.add(1);
+                        *chars_ptr = ch;
+                        chars_ptr = chars_ptr.add(1);
+                        *positions_ptr = pos;
+                        positions_ptr = positions_ptr.add(1);
 
-                    mask = mask & mask.wrapping_sub(1);
-                    if mask == 0 {
-                        break 'outer;
+                        mask = mask & mask.wrapping_sub(1);
+                        if mask == 0 {
+                            break 'outer;
+                        }
                     }
                 }
+
+                chars.set_len(chars.len() + count);
+                positions.set_len(positions.len() + count);
             }
 
-            chars.set_len(chars.len() + count);
-            positions.set_len(positions.len() + count);
+            ptr = ptr.add(BLOCK_SIZE);
+            offset += BLOCK_SIZE;
         }
-
-        ptr = ptr.add(BLOCK_SIZE);
-        offset += BLOCK_SIZE;
     }
 }
 
@@ -427,229 +429,231 @@ unsafe fn classify_ssse3(input: &[u8], chars: &mut Vec<u8>, positions: &mut Vec<
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn classify_avx2(input: &[u8], chars: &mut Vec<u8>, positions: &mut Vec<usize>) {
-    // Same algorithm as classify_ssse3, but working on half the amount of twice as long vectors.
+    unsafe {
+        // Same algorithm as classify_ssse3, but working on half the amount of twice as long vectors.
 
-    const NOTHING: i8 = 0;
-    const GROUP_A: i8 = 0x10;
-    const GROUP_B: i8 = 0x20;
-    const GROUP_C: i8 = 0x02;
-    const GROUP_D: i8 = 0x06;
-    const GROUP_E: i8 = 0x40;
-    const GROUP_F: i8 = 0x04;
-    const GROUP_G: i8 = 0x08;
+        const NOTHING: i8 = 0;
+        const GROUP_A: i8 = 0x10;
+        const GROUP_B: i8 = 0x20;
+        const GROUP_C: i8 = 0x02;
+        const GROUP_D: i8 = 0x06;
+        const GROUP_E: i8 = 0x40;
+        const GROUP_F: i8 = 0x04;
+        const GROUP_G: i8 = 0x08;
 
-    let lo_nibbles_lookup = _mm256_setr_epi8(
-        /* 0 */ GROUP_G | GROUP_B,
-        /* 1 */ GROUP_G | GROUP_B,
-        /* 2 */ GROUP_G | GROUP_B,
-        /* 3 */ GROUP_G,
-        /* 4 */ GROUP_G,
-        /* 5 */ GROUP_G,
-        /* 6 */ GROUP_G | GROUP_C,
-        /* 7 */ GROUP_G | GROUP_C,
-        /* 8 */ GROUP_G,
-        /* 9 */ GROUP_G | GROUP_A,
-        /* a */ GROUP_G | GROUP_A,
-        /* b */ GROUP_G,
-        /* c */ GROUP_G | GROUP_E,
-        /* d */ GROUP_G | GROUP_A | GROUP_E,
-        /* e */ GROUP_G | GROUP_E,
-        /* f */ GROUP_G | GROUP_D | GROUP_F,
+        let lo_nibbles_lookup = _mm256_setr_epi8(
+            /* 0 */ GROUP_G | GROUP_B,
+            /* 1 */ GROUP_G | GROUP_B,
+            /* 2 */ GROUP_G | GROUP_B,
+            /* 3 */ GROUP_G,
+            /* 4 */ GROUP_G,
+            /* 5 */ GROUP_G,
+            /* 6 */ GROUP_G | GROUP_C,
+            /* 7 */ GROUP_G | GROUP_C,
+            /* 8 */ GROUP_G,
+            /* 9 */ GROUP_G | GROUP_A,
+            /* a */ GROUP_G | GROUP_A,
+            /* b */ GROUP_G,
+            /* c */ GROUP_G | GROUP_E,
+            /* d */ GROUP_G | GROUP_A | GROUP_E,
+            /* e */ GROUP_G | GROUP_E,
+            /* f */ GROUP_G | GROUP_D | GROUP_F,
 
-        /* 0 */ GROUP_G | GROUP_B,
-        /* 1 */ GROUP_G | GROUP_B,
-        /* 2 */ GROUP_G | GROUP_B,
-        /* 3 */ GROUP_G,
-        /* 4 */ GROUP_G,
-        /* 5 */ GROUP_G,
-        /* 6 */ GROUP_G | GROUP_C,
-        /* 7 */ GROUP_G | GROUP_C,
-        /* 8 */ GROUP_G,
-        /* 9 */ GROUP_G | GROUP_A,
-        /* a */ GROUP_G | GROUP_A,
-        /* b */ GROUP_G,
-        /* c */ GROUP_G | GROUP_E,
-        /* d */ GROUP_G | GROUP_A | GROUP_E,
-        /* e */ GROUP_G | GROUP_E,
-        /* f */ GROUP_G | GROUP_D | GROUP_F,
-    );
+            /* 0 */ GROUP_G | GROUP_B,
+            /* 1 */ GROUP_G | GROUP_B,
+            /* 2 */ GROUP_G | GROUP_B,
+            /* 3 */ GROUP_G,
+            /* 4 */ GROUP_G,
+            /* 5 */ GROUP_G,
+            /* 6 */ GROUP_G | GROUP_C,
+            /* 7 */ GROUP_G | GROUP_C,
+            /* 8 */ GROUP_G,
+            /* 9 */ GROUP_G | GROUP_A,
+            /* a */ GROUP_G | GROUP_A,
+            /* b */ GROUP_G,
+            /* c */ GROUP_G | GROUP_E,
+            /* d */ GROUP_G | GROUP_A | GROUP_E,
+            /* e */ GROUP_G | GROUP_E,
+            /* f */ GROUP_G | GROUP_D | GROUP_F,
+        );
 
-    let hi_nibbles_lookup = _mm256_setr_epi8(
-        /* 0 */ GROUP_A,
-        /* 1 */ NOTHING,
-        /* 2 */ GROUP_B | GROUP_C | GROUP_D,
-        /* 3 */ GROUP_E | GROUP_F,
-        /* 4 */ NOTHING,
-        /* 5 */ NOTHING,
-        /* 6 */ NOTHING,
-        /* 7 */ NOTHING,
-        /* 8 */ GROUP_G,
-        /* 9 */ GROUP_G,
-        /* a */ GROUP_G,
-        /* b */ GROUP_G,
-        /* c */ GROUP_G,
-        /* d */ GROUP_G,
-        /* e */ GROUP_G,
-        /* f */ GROUP_G,
+        let hi_nibbles_lookup = _mm256_setr_epi8(
+            /* 0 */ GROUP_A,
+            /* 1 */ NOTHING,
+            /* 2 */ GROUP_B | GROUP_C | GROUP_D,
+            /* 3 */ GROUP_E | GROUP_F,
+            /* 4 */ NOTHING,
+            /* 5 */ NOTHING,
+            /* 6 */ NOTHING,
+            /* 7 */ NOTHING,
+            /* 8 */ GROUP_G,
+            /* 9 */ GROUP_G,
+            /* a */ GROUP_G,
+            /* b */ GROUP_G,
+            /* c */ GROUP_G,
+            /* d */ GROUP_G,
+            /* e */ GROUP_G,
+            /* f */ GROUP_G,
 
-        /* 0 */ GROUP_A,
-        /* 1 */ NOTHING,
-        /* 2 */ GROUP_B | GROUP_C | GROUP_D,
-        /* 3 */ GROUP_E | GROUP_F,
-        /* 4 */ NOTHING,
-        /* 5 */ NOTHING,
-        /* 6 */ NOTHING,
-        /* 7 */ NOTHING,
-        /* 8 */ GROUP_G,
-        /* 9 */ GROUP_G,
-        /* a */ GROUP_G,
-        /* b */ GROUP_G,
-        /* c */ GROUP_G,
-        /* d */ GROUP_G,
-        /* e */ GROUP_G,
-        /* f */ GROUP_G,
-    );
+            /* 0 */ GROUP_A,
+            /* 1 */ NOTHING,
+            /* 2 */ GROUP_B | GROUP_C | GROUP_D,
+            /* 3 */ GROUP_E | GROUP_F,
+            /* 4 */ NOTHING,
+            /* 5 */ NOTHING,
+            /* 6 */ NOTHING,
+            /* 7 */ NOTHING,
+            /* 8 */ GROUP_G,
+            /* 9 */ GROUP_G,
+            /* a */ GROUP_G,
+            /* b */ GROUP_G,
+            /* c */ GROUP_G,
+            /* d */ GROUP_G,
+            /* e */ GROUP_G,
+            /* f */ GROUP_G,
+        );
 
-    let vec_x00 = _mm256_set1_epi8(0x00);
-    let vec_x0f = _mm256_set1_epi8(0x0f);
-    let vec_x20 = _mm256_set1_epi8(0x20);
-    let vec_x80 = _mm256_set1_epi8(-128);
+        let vec_x00 = _mm256_set1_epi8(0x00);
+        let vec_x0f = _mm256_set1_epi8(0x0f);
+        let vec_x20 = _mm256_set1_epi8(0x20);
+        let vec_x80 = _mm256_set1_epi8(-128);
 
-    let compact_lookup = _mm256_setr_epi8(
-        /* 0 */ CH_WHITESPACE as i8,
-        /* 1 */ CH_EXCL_QUEST_MARK as i8,
-        /* 2 */ CH_DOUBLE_QUOTE as i8,
-        /* 3 */ -1, // Should not be present
-        /* 4 */ CH_OTHER_AMPERSAND as i8,
-        /* 5 */ CH_SINGLE_QUOTE as i8,
-        /* 6 */ -1, // Should not be present
-        /* 7 */ -1, // Should not be present
-        /* 8 */ CH_OTHER_UTF8 as i8,
-        /* 9 */ CH_SLASH as i8,
-        /* a */ -1, // Should not be present
-        /* b */ CH_EXCL_QUEST_MARK as i8,
-        /* c */ CH_LESS_THAN as i8,
-        /* d */ CH_EQUAL as i8,
-        /* e */ CH_GREATER_THAN as i8,
-        /* f */ CH_OTHER as i8,
+        let compact_lookup = _mm256_setr_epi8(
+            /* 0 */ CH_WHITESPACE as i8,
+            /* 1 */ CH_EXCL_QUEST_MARK as i8,
+            /* 2 */ CH_DOUBLE_QUOTE as i8,
+            /* 3 */ -1, // Should not be present
+            /* 4 */ CH_OTHER_AMPERSAND as i8,
+            /* 5 */ CH_SINGLE_QUOTE as i8,
+            /* 6 */ -1, // Should not be present
+            /* 7 */ -1, // Should not be present
+            /* 8 */ CH_OTHER_UTF8 as i8,
+            /* 9 */ CH_SLASH as i8,
+            /* a */ -1, // Should not be present
+            /* b */ CH_EXCL_QUEST_MARK as i8,
+            /* c */ CH_LESS_THAN as i8,
+            /* d */ CH_EQUAL as i8,
+            /* e */ CH_GREATER_THAN as i8,
+            /* f */ CH_OTHER as i8,
 
-        /* 0 */ CH_WHITESPACE as i8,
-        /* 1 */ CH_EXCL_QUEST_MARK as i8,
-        /* 2 */ CH_DOUBLE_QUOTE as i8,
-        /* 3 */ -1, // Should not be present
-        /* 4 */ CH_OTHER_AMPERSAND as i8,
-        /* 5 */ CH_SINGLE_QUOTE as i8,
-        /* 6 */ -1, // Should not be present
-        /* 7 */ -1, // Should not be present
-        /* 8 */ CH_OTHER_UTF8 as i8,
-        /* 9 */ CH_SLASH as i8,
-        /* a */ -1, // Should not be present
-        /* b */ CH_EXCL_QUEST_MARK as i8,
-        /* c */ CH_LESS_THAN as i8,
-        /* d */ CH_EQUAL as i8,
-        /* e */ CH_GREATER_THAN as i8,
-        /* f */ CH_OTHER as i8,
-    );
+            /* 0 */ CH_WHITESPACE as i8,
+            /* 1 */ CH_EXCL_QUEST_MARK as i8,
+            /* 2 */ CH_DOUBLE_QUOTE as i8,
+            /* 3 */ -1, // Should not be present
+            /* 4 */ CH_OTHER_AMPERSAND as i8,
+            /* 5 */ CH_SINGLE_QUOTE as i8,
+            /* 6 */ -1, // Should not be present
+            /* 7 */ -1, // Should not be present
+            /* 8 */ CH_OTHER_UTF8 as i8,
+            /* 9 */ CH_SLASH as i8,
+            /* a */ -1, // Should not be present
+            /* b */ CH_EXCL_QUEST_MARK as i8,
+            /* c */ CH_LESS_THAN as i8,
+            /* d */ CH_EQUAL as i8,
+            /* e */ CH_GREATER_THAN as i8,
+            /* f */ CH_OTHER as i8,
+        );
 
-    let mut ptr = input.as_ptr();
-    let end = input.as_ptr().add(input.len());
-    debug_assert!(ptr as usize % BLOCK_SIZE == 0);
-    debug_assert!(end as usize % BLOCK_SIZE == 0);
+        let mut ptr = input.as_ptr();
+        let end = input.as_ptr().add(input.len());
+        debug_assert!(ptr as usize % BLOCK_SIZE == 0);
+        debug_assert!(end as usize % BLOCK_SIZE == 0);
 
-    let mut offset = 0;
+        let mut offset = 0;
 
-    #[repr(align(64))]
-    struct ScratchPad([u8; BLOCK_SIZE]);
-    let mut scratchpad = ScratchPad([0; 64]);
+        #[repr(align(64))]
+        struct ScratchPad([u8; BLOCK_SIZE]);
+        let mut scratchpad = ScratchPad([0; 64]);
 
-    let mut prev_mask = 1u64 << 63;
+        let mut prev_mask = 1u64 << 63;
 
-    while ptr < end {
-        let mask_a = {
-            let input = _mm256_load_si256(ptr as *const __m256i); // TODO: Stream load could be good, but it is not available in rust. :-(
+        while ptr < end {
+            let mask_a = {
+                let input = _mm256_load_si256(ptr as *const __m256i); // TODO: Stream load could be good, but it is not available in rust. :-(
 
-            let lo_nibbles = _mm256_and_si256(input, vec_x0f);
-            let hi_nibbles = _mm256_and_si256(_mm256_srli_epi16(input, 4), vec_x0f);
-            let lo_translated = _mm256_shuffle_epi8(lo_nibbles_lookup, lo_nibbles);
-            let hi_translated = _mm256_shuffle_epi8(hi_nibbles_lookup, hi_nibbles);
-            let groups = _mm256_and_si256(lo_translated, hi_translated);
+                let lo_nibbles = _mm256_and_si256(input, vec_x0f);
+                let hi_nibbles = _mm256_and_si256(_mm256_srli_epi16(input, 4), vec_x0f);
+                let lo_translated = _mm256_shuffle_epi8(lo_nibbles_lookup, lo_nibbles);
+                let hi_translated = _mm256_shuffle_epi8(hi_nibbles_lookup, hi_nibbles);
+                let groups = _mm256_and_si256(lo_translated, hi_translated);
 
-            let mask = _mm256_cmpeq_epi8(groups, vec_x00);
+                let mask = _mm256_cmpeq_epi8(groups, vec_x00);
 
-            let input = _mm256_min_epu8(input, vec_x80);
-            let input = _mm256_or_si256(input, mask);
-            let input = _mm256_subs_epu8(input, vec_x20);
-            let input = _mm256_xor_si256(input, groups);
-            let input = _mm256_shuffle_epi8(compact_lookup, input);
+                let input = _mm256_min_epu8(input, vec_x80);
+                let input = _mm256_or_si256(input, mask);
+                let input = _mm256_subs_epu8(input, vec_x20);
+                let input = _mm256_xor_si256(input, groups);
+                let input = _mm256_shuffle_epi8(compact_lookup, input);
 
-            _mm256_store_si256(&mut scratchpad.0[0] as *mut u8 as *mut __m256i, input);
+                _mm256_store_si256(&mut scratchpad.0[0] as *mut u8 as *mut __m256i, input);
 
-            (_mm256_movemask_epi8(mask) as u32) as u64
-        };
+                (_mm256_movemask_epi8(mask) as u32) as u64
+            };
 
-        let mask_b = {
-            let input = _mm256_load_si256(ptr.add(32) as *const __m256i); // TODO: Stream load could be good, but it is not available in rust. :-(
+            let mask_b = {
+                let input = _mm256_load_si256(ptr.add(32) as *const __m256i); // TODO: Stream load could be good, but it is not available in rust. :-(
 
-            let lo_nibbles = _mm256_and_si256(input, vec_x0f);
-            let hi_nibbles = _mm256_and_si256(_mm256_srli_epi16(input, 4), vec_x0f);
-            let lo_translated = _mm256_shuffle_epi8(lo_nibbles_lookup, lo_nibbles);
-            let hi_translated = _mm256_shuffle_epi8(hi_nibbles_lookup, hi_nibbles);
-            let groups = _mm256_and_si256(lo_translated, hi_translated);
+                let lo_nibbles = _mm256_and_si256(input, vec_x0f);
+                let hi_nibbles = _mm256_and_si256(_mm256_srli_epi16(input, 4), vec_x0f);
+                let lo_translated = _mm256_shuffle_epi8(lo_nibbles_lookup, lo_nibbles);
+                let hi_translated = _mm256_shuffle_epi8(hi_nibbles_lookup, hi_nibbles);
+                let groups = _mm256_and_si256(lo_translated, hi_translated);
 
-            let mask = _mm256_cmpeq_epi8(groups, vec_x00);
+                let mask = _mm256_cmpeq_epi8(groups, vec_x00);
 
-            let input = _mm256_min_epu8(input, vec_x80);
-            let input = _mm256_or_si256(input, mask);
-            let input = _mm256_subs_epu8(input, vec_x20);
-            let input = _mm256_xor_si256(input, groups);
-            let input = _mm256_shuffle_epi8(compact_lookup, input);
+                let input = _mm256_min_epu8(input, vec_x80);
+                let input = _mm256_or_si256(input, mask);
+                let input = _mm256_subs_epu8(input, vec_x20);
+                let input = _mm256_xor_si256(input, groups);
+                let input = _mm256_shuffle_epi8(compact_lookup, input);
 
-            _mm256_store_si256(&mut scratchpad.0[32] as *mut u8 as *mut __m256i, input);
+                _mm256_store_si256(&mut scratchpad.0[32] as *mut u8 as *mut __m256i, input);
 
-            (_mm256_movemask_epi8(mask) as u32) as u64
-        };
+                (_mm256_movemask_epi8(mask) as u32) as u64
+            };
 
-        let mut mask = !(mask_a | (mask_b << 32));
+            let mut mask = !(mask_a | (mask_b << 32));
 
-        let tmp = mask;
-        mask = mask | (mask << 1) | (prev_mask >> 63);
-        prev_mask = tmp;
+            let tmp = mask;
+            mask = mask | (mask << 1) | (prev_mask >> 63);
+            prev_mask = tmp;
 
-        if mask != 0 {
-            let count = mask.count_ones() as usize;
+            if mask != 0 {
+                let count = mask.count_ones() as usize;
 
-            chars.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
-            positions.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
-            let mut chars_ptr = chars.as_mut_ptr().add(chars.len());
-            let mut positions_ptr = positions.as_mut_ptr().add(positions.len());
+                chars.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
+                positions.reserve(BLOCK_SIZE); // Max amount of control characters we may find.
+                let mut chars_ptr = chars.as_mut_ptr().add(chars.len());
+                let mut positions_ptr = positions.as_mut_ptr().add(positions.len());
 
-            'outer: loop {
-                // TODO: Verify that this is unrolled
-                // TODO: Fine-tune the amount of repetitions
-                for _ in 0..4 {
-                    let index = mask.trailing_zeros() as usize;
+                'outer: loop {
+                    // TODO: Verify that this is unrolled
+                    // TODO: Fine-tune the amount of repetitions
+                    for _ in 0..4 {
+                        let index = mask.trailing_zeros() as usize;
 
-                    let ch = *scratchpad.0.get_unchecked(index); // Safety: u64 has max 63 trailing zeroes, so that will never overflow
-                    let pos = index + offset;
+                        let ch = *scratchpad.0.get_unchecked(index); // Safety: u64 has max 63 trailing zeroes, so that will never overflow
+                        let pos = index + offset;
 
-                    *chars_ptr = ch;
-                    chars_ptr = chars_ptr.add(1);
-                    *positions_ptr = pos;
-                    positions_ptr = positions_ptr.add(1);
+                        *chars_ptr = ch;
+                        chars_ptr = chars_ptr.add(1);
+                        *positions_ptr = pos;
+                        positions_ptr = positions_ptr.add(1);
 
-                    mask = mask & mask.wrapping_sub(1);
-                    if mask == 0 {
-                        break 'outer;
+                        mask = mask & mask.wrapping_sub(1);
+                        if mask == 0 {
+                            break 'outer;
+                        }
                     }
                 }
+
+                chars.set_len(chars.len() + count);
+                positions.set_len(positions.len() + count);
             }
 
-            chars.set_len(chars.len() + count);
-            positions.set_len(positions.len() + count);
+            ptr = ptr.add(BLOCK_SIZE);
+            offset += BLOCK_SIZE;
         }
-
-        ptr = ptr.add(BLOCK_SIZE);
-        offset += BLOCK_SIZE;
     }
 }
 

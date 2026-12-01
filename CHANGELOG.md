@@ -6,6 +6,7 @@
  * Replaced `paste` (unmaintained) with `pastey`.
  * Updated `num_enum` to 0.7, which no longer depends on the unmaintained `derivative`.
  * Requires Rust 1.87 or newer.
+ * Moved to Rust edition 2024.
 
 ## 0.2.3
 
