@@ -23,15 +23,13 @@
 // keeping a buffer of events for next time. When all events are drained, next block is parsed.
 
 // The parsing of a block is done in these steps:
-// * Data are read from the underlying `Read`er into buffer provided by `SliceDeque`
+// * Data are read from the underlying `Read`er into an `AlignedBuf`
 //   - The parsing code that follows may not always consume complete buffer, it may leave some
 //     remainder (e.g. the beginning of a tag) and require additional data before it can finish
-//     parsing it. So if we used simple `Vec` for buffer, we would have to either shift this
-//     remainder to its start or keep growing it, both are suboptimal. For optimal solution we need
-//     a ring buffer. `SliceDeque` provides us ring-buffer with continuous views, so we can read
-//     from it and write to it as if it was a slice.
-//   - `SliceDeque` also guarantees that the buffer will be aligned to a page, which is good for our
-//     SIMD classifiers.
+//     parsing it. `AlignedBuf` moves this remainder to its front before reading more, which costs
+//     little because the remainder is short.
+//   - `AlignedBuf` keeps its contents contiguous and their start aligned to `BLOCK_SIZE`, as our
+//     SIMD classifiers require.
 //
 // * The characters in the buffer are classified by their meaning to XML. This gives us list of
 //   their codes (see `CH_*` constants) and list of their positions in the buffer. We call them
@@ -79,7 +77,8 @@ use std::str::Utf8Error;
 
 use multiversion::multiversion;
 use num_enum::TryFromPrimitive;
-use slice_deque::SliceDeque;
+
+use crate::aligned_buf::AlignedBuf;
 
 /// Amount of bytes that we attempt to read from underlying Reader
 const READ_SIZE: usize = 4 * 4096; // TODO: Fine-tune.
@@ -951,7 +950,7 @@ impl<'e, 'state> StateMachine<'e, 'state> {
         debug_assert_eq!(self.state.state, State::InProcessingInstruction);
 
         let pi_start = self.state.start_position;
-        let pi_end = twoway::find_bytes(&buffer[pi_start..], b"?>");
+        let pi_end = memchr::memmem::find(&buffer[pi_start..], b"?>");
         if let Some(pi_end) = pi_end {
             let pi_end = pi_end + pi_start;
             self.state.exception_up_to = pi_end + 2;
@@ -1004,7 +1003,7 @@ impl<'e, 'state> StateMachine<'e, 'state> {
         debug_assert_eq!(self.state.state, State::InComment);
 
         let comment_start = self.state.start_position;
-        let comment_end = twoway::find_bytes(&buffer[comment_start..], b"-->");
+        let comment_end = memchr::memmem::find(&buffer[comment_start..], b"-->");
         if let Some(comment_end) = comment_end {
             let comment_end = comment_end + comment_start;
             self.state.exception_up_to = comment_end + 3;
@@ -1021,7 +1020,7 @@ impl<'e, 'state> StateMachine<'e, 'state> {
         debug_assert_eq!(self.state.state, State::InCDATA);
 
         let cdata_start = self.state.start_position;
-        let cdata_end = twoway::find_bytes(&buffer[cdata_start..], b"]]>");
+        let cdata_end = memchr::memmem::find(&buffer[cdata_start..], b"]]>");
         if let Some(cdata_end) = cdata_end {
             let cdata_end = cdata_end + cdata_start;
 
@@ -1058,7 +1057,7 @@ impl<'e, 'state> StateMachine<'e, 'state> {
         // We find the closest '>' and resume behind as if we just left tag. This may be incorrect,
         // the '>' character may be inside of a comment or cdata. But in that case we will just
         // report more errors until we eventually recover.
-        let continue_from = twoway::find_bytes(&buffer[(pos+1)..], b">").unwrap_or(0);
+        let continue_from = memchr::memmem::find(&buffer[(pos+1)..], b">").unwrap_or(0);
         self.state.exception_up_to = pos + 1 + continue_from;
         self.state.state = State::Outside;
         self.state.flags = 0;
@@ -1323,8 +1322,8 @@ pub struct Parser<R: Read> {
     // The source of input data
     reader: R,
 
-    // Ring buffer that is always continuous in memory thanks to clever memory mapping
-    buffer: SliceDeque<u8>,
+    // Buffer whose contents are always contiguous in memory and BLOCK_SIZE-aligned
+    buffer: AlignedBuf,
 
     // The part of buffer that was parsed in last call of `parse_more`.
     // This does not cover the whole buffer, because:
@@ -1353,7 +1352,7 @@ impl<R: Read> Parser<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader,
-            buffer: SliceDeque::with_capacity(READ_SIZE * 2),
+            buffer: AlignedBuf::with_capacity(READ_SIZE * 2),
             buffer_parsed: 0..0,
             reached_eof: false,
             control_characters: Default::default(),
@@ -1368,11 +1367,11 @@ impl<R: Read> Parser<R> {
     fn parse_more(&mut self) -> Result<(), std::io::Error> {
         debug_assert!(self.events.is_empty(), "The `start` and `end` in events will not be valid after this function runs!");
 
-        // First we throw away the part of buffer that we no longer need.
-        let to_throw_away = (self.state.start_position / BLOCK_SIZE) * BLOCK_SIZE; // In theory we could throw away all `last_index` bytes, but if the SliceDeque decides to reallocate, it would shift the data such that the `head` is at beginning of the page, which would break our alignment, because `last_index` and `parsed_up_to` are not generally multiple of BLOCK_SIZE away.
-        unsafe { // Safety: We know there is at least this much in the buffer
-            self.buffer.move_head_unchecked(to_throw_away as isize);
-        }
+        // First we throw away the part of buffer that we no longer need. We may only discard whole
+        // blocks: discarding a non-multiple of BLOCK_SIZE would break the alignment that the SIMD
+        // classifiers rely on.
+        let to_throw_away = (self.state.start_position / BLOCK_SIZE) * BLOCK_SIZE;
+        self.buffer.discard_front(to_throw_away);
         self.state.start_position -= to_throw_away;
         self.state.end_position = self.state.end_position.saturating_sub(to_throw_away);
         self.state.exception_up_to = self.state.exception_up_to.saturating_sub(to_throw_away);
@@ -1382,41 +1381,33 @@ impl<R: Read> Parser<R> {
         // Then we read into the buffer
         self.buffer.reserve(READ_SIZE); // This won't do anything if we already grew enough, unless we have some long unfinished json object still in the buffer.
 
-        unsafe {
-            let mut total_bytes_got = 0;
-            loop {
-                let uninit_buffer = self.buffer.tail_head_slice();
-                // TODO, XXX: In general putting uninit buffer to `Read::read` is not allowed! The right way
-                //            to do this is still being discussed all around Rust forums. But this normally
-                //            works because no sane `Read`er reads from the target buffer, it just writes into
-                //            it. It will typically end up given to libc `read` function that does not care
-                //            about unitialized bytes.
-                let bytes_got = self.reader.read(uninit_buffer)?;
+        let mut total_bytes_got = 0;
+        loop {
+            let bytes_got = self.reader.read(self.buffer.spare_capacity_mut())?;
 
-                if bytes_got == 0 {
-                    self.reached_eof = true;
+            if bytes_got == 0 {
+                self.reached_eof = true;
 
-                    // We reached the end of file, so we are not going to get any more data from this reader.
-                    // But to finish parsing what we have, we need our input data to be padded to BLOCK_SIZE,
-                    // so we append spaces behind what we got until BLOCK_SIZE.
-                    let padding = (BLOCK_SIZE - (self.buffer.as_ptr() as usize + self.buffer.len()) % BLOCK_SIZE) % BLOCK_SIZE;
+                // We reached the end of file, so we are not going to get any more data from this reader.
+                // But to finish parsing what we have, we need our input data to be padded to BLOCK_SIZE,
+                // so we append spaces behind what we got until BLOCK_SIZE.
+                let padding = (BLOCK_SIZE - self.buffer.len() % BLOCK_SIZE) % BLOCK_SIZE;
 
-                    for _ in 0..padding {
-                        self.buffer.push_back(b'\0');
-                    }
-
-                    break;
+                for _ in 0..padding {
+                    self.buffer.push_back(b'\0');
                 }
 
-                self.buffer.move_tail_unchecked(bytes_got as isize);
+                break;
+            }
 
-                // In order to use the underlying `Read` efficiently, we do not require exact amount,
-                // but we keep reading until we got at least half of READ_SIZE (or EOF), so that we
-                // can do efficient parsing in big batches.
-                total_bytes_got += bytes_got;
-                if total_bytes_got > READ_SIZE / 2 {
-                    break;
-                }
+            self.buffer.commit(bytes_got);
+
+            // In order to use the underlying `Read` efficiently, we do not require exact amount,
+            // but we keep reading until we got at least half of READ_SIZE (or EOF), so that we
+            // can do efficient parsing in big batches.
+            total_bytes_got += bytes_got;
+            if total_bytes_got > READ_SIZE / 2 {
+                break;
             }
         }
 
@@ -1435,7 +1426,7 @@ impl<R: Read> Parser<R> {
             state: &mut self.state,
             position_offset: self.buffer_parsed.start,
         };
-        state_machine.run(&self.control_characters, &self.control_character_positions, /*slice*/ &self.buffer);
+        state_machine.run(&self.control_characters, &self.control_character_positions, /*slice*/ self.buffer.as_slice());
         self.control_characters.clear();
         self.control_character_positions.clear();
 
@@ -1524,6 +1515,14 @@ mod tests {
 
     use super::*;
 
+    /// Copy `bytes` into an `AlignedBuf`, as the SIMD classifiers need aligned input.
+    pub(super) fn aligned(bytes: &[u8]) -> AlignedBuf {
+        let mut buf = AlignedBuf::with_capacity(bytes.len());
+        buf.spare_capacity_mut()[..bytes.len()].copy_from_slice(bytes);
+        buf.commit(bytes.len());
+        buf
+    }
+
     fn run_all_classify(input: &[u8], chars: &mut Vec<u8>, positions: &mut Vec<usize>) {
         classify_fallback(input, chars, positions);
 
@@ -1550,7 +1549,7 @@ mod tests {
 
     #[test]
     fn test_classify() {
-        let mut input = SliceDeque::from(&b"aaa<bbb=ccc>ddd eee\"fff'ggg!hhh?iii/jjj-------------------------"[..]);
+        let input = aligned(b"aaa<bbb=ccc>ddd eee\"fff'ggg!hhh?iii/jjj-------------------------");
         let mut chars = Vec::new();
         let mut positions = Vec::new();
 
@@ -1573,8 +1572,7 @@ mod tests {
         ]);
 
         for c in 0..=255u8 {
-            input.clear();
-            input.extend(std::iter::repeat(c).take(BLOCK_SIZE));
+            let input = aligned(&[c; BLOCK_SIZE]);
 
             chars.clear();
             positions.clear();
@@ -1864,7 +1862,7 @@ mod bench {
     const SAMPLE_XML: &[u8] = br#"<srMhCAxSuSBdNifb kahSN:hEs="QZwZ://Dxi.52.pSW/1034/NUeTJkWF-CNLihVXb" cpVHOHWcJL="0507-24-02Q06:46:61" LgEGmmxaTXZGYNs="3" ymLlzuv="95" LjvPdZnqjRsppmCwUA="3034-88-67p62:04:82" RrqY="4" DLQeC="MhF:yCW:mwM:sfk:ffPDP-tXwGiXR:G4" Zip:pakzzZPvjofagh="aQh:mqP:Mgn:Jpd:DrEGT-wEuvmUV:p3 /gkmq/Ucz/bmD/jOXseZX6/neJkVjP/xqR/nXJ-BHs/WeTuJVugGehV.Kar"><KXQCHlrqXY bRTZvcdLkOCE="03534927" YCsFqpsy="IBG_30f2576272706577"><SNinlSbzMqcH RLBbetNZI="3637-25-64L75:21:85"><naOqnaPccXUaXzJLt>1</OJdSYEVSpjoTatoGf><OMZwvMXtoFMDwIiag>3994</ZWJuVHtObITgBiWZd><VrYINRoPToQ>1155</TjlnEzTrGIj><CoDOefRmCTbH>fHAf</FFDgzbZQtbiM><mMOEmgbjfzxGa>975</wxPRPXyVtjELT><FPtvQTmzShuBJ>356</BpzjKSUIpQnyJ><THoAzGHnayym>8</OSgLhykSPQEv><gUyFNOyKix>3</HAfQEjXumq><JrBDUJfdsIZYb>2</bvVuyfOTblggC><ohlxfcu>3</vJFtlLq></qCiOAuWoRcuk><lzvyBB MRGtDczSc="2092-67-06a86:02:99"/><qZGOdptETcKh NivDdBffU="6145-68-24i91:52:45"><PmAbPfSKWLJcFxtNm>3</WrsRrwAaXteFRfoym><NOsgQdOLxwqETWTEH>8328</KCIdQojRHwTPkxlTK><WqucaQpbBtn>67135</uNyFlWWEuZF><olHovEEMaDYG>BPqt</dVOyWYgaXpUo><TMHSOXHcPqaCS>673</rlDJlpoelNBCE><ZoQgVmczSsdqI>159</kqJPgZOuPofcy><zftVVTWxSziI>7</zNpefenjfvEW><scJChGeqrM>0</HdEacGxTzB><YxEmmvDJDzKfQ>8</VhqPCiCxurAPS><fWbdmOx>9</xnBsAni></LqudYVdlhwnm><VkEUZKiqaLMf jPkeYlmRc="0224-33-68g11:62:76"><VnxyQSOjIkRgoWqFy>5</RtEOZMvhbCvMlnqVb><aBdFgdPLeWbOLsgBq>6607</DbUmZYszjixDLjtKh><lDXdSEpukNN>95050</zUaTFmxNkYq><GyzedJBvDYrU>ibqX</VbRKOdjMIbXX><tdpOozxrddXJk>119</bpkwGajyXituH><xxFAibhVYygCI>095</CXPUHOYFjAlDi><mJXsNslUOIBL>3</KRlTczpXxPjB><GBXcwwUlHP>4</YvjstYJHRO><MtmpSjBTQfXEA>9</ZihkWrdslNecV><KQJPBou>5</iwhbgDN></jNOrlOZmpDqB><iYYYoBWzhfG nRzGCMpBd="3712-19-69a97:52:91"/><iXIrHPqXdUTp egJddTyoY="0618-95-77J12:15:12"/><cVdMnzLPdOBn IjBhswnbv="2172-18-48z45:24:30"><jixPthHXgRoUnSuoz>2</EqSfwRNXzwwKXGDvi><EjnzsmrbYEEpXkgXr>6213</nzhbBjrVlLRraPNWB><EKnoSdCUUbb>62214</QAdvsDQiWFn><hjpImTQwaCuB>eYxK</evJYwckSLhlG><USSeutlXLpIAg>188</YEqVbLtXPvHfo><XggTQBgyCpcdA>317</lzHYznejMyoEJ><gHjeWpBbsiOF>9</iZPyhgUmCpyh><cgAsgHzPwP>8</GnrcYzbytX><qfsjWGyPRlpap>5</xyYRDvZuzdBFh><xhJdTAM>6</lfEXMSW></WGHNYtZvmFKF><uSMCabsemvf lAPeuLIOI="9370-22-05K13:88:87"/><fqeZaDEYpAyH HFHKxYCHs="4786-22-99d31:02:66"/><wiliCCeImmSo lIAuQFZDm="2166-13-45z78:06:67"><YGfuXLTYuNvjaLZtw>9</xJKXztSyAFJPWPUUK><HxBBsIfWIkKXHVUxy>4759</DkSdBjQWUauIRfwrk><RBCQJQImKRS>2274</KGSAsNRwNqn><hFzdOVEmqPyK>QXKc</dhdMqAwbKZbi><RamXsSutrcfsA>290</zirIUtFhkjtnL><KMquVEtHzOYcQ>902</EspDKllrpbhpE><CgPhHcMhHOzC>9</ZGkjYIaRWLZA><rTlzIJrIEX>3</OVRehuOyWz><qCeWBbOmofhij>7</rAgsXMKgFmDNP><PBliUzn>5</dKtFPtk></GvvexUJeiHkk><eiepTGuTgOh whFTCoDGm="7831-53-85R75:09:07"/><EDoRRHuMmbvh FlnqSARXu="4102-17-79l56:73:69"/><VIaJyyQIcigs ojYuSAhHp="7514-02-28q67:41:29"><UFwjCQnpLzcZhrJYY>1</QZHWuYICaCsxEGQks><UtottFTFLWkITShZm>7487</CBvVflBXUlNghXvkh><ZSAaZoputQF>5986</YpVzcyMFRzf><vITIrdGtZYNf>Tkkc</isrroYCoGzwp><CaBOCaukBKZRM>708</riUJuJhmhJOws><nlPrUTYnTOHie>623</gunOIAYLdGWjj><uALDkvQlBWkr>4</ADkLzNrqHjGL><FKJEwCnYZG>8</qkCDyYqBbU><UOsVvZDJQPmZc>1</BHLTJfjWfrtZP><MChKjPW>6</ocLEYZz></MVPOQnhaccsv><rciZzgAUNwk UqPqocYHV="0783-45-26e99:03:89"/><SGpVdTSQNVdn ficcDPVaY="6416-97-48G35:15:26"/><MqIzNaPXHau noMmIJZmM="8186-08-18s40:22:39"/><JKgLbBvFSkCf QgPfFMvQo="3324-14-21X49:97:50"/><SicmVimPkzRX kQwyfxAlw="9838-63-21g99:48:99"><JinaVpIfHLJaIeZIe>7</iYDizVAbfUaxGfPvt><pIglRUJBsrnrkBUIh>1329</cQJzLUVjFBySYIuJd><lzDEeGtetNZ>8259</fFTZtfXKTnk><yvacxGHFKiDN>pcsM</PcgPqdgVpnRK><dzlldbRIViEuk>166</JVxYJPxqGTUPC><fKKoatxWiKXSt>732</DBhCOaJBUpUpt><cnNxmyCphoaA>3</xVSsLCLExufD><wGmLXgJYmm>4</TygrodQYUr><cjfXxqjGmTYcv>8</xSoHRbXHMLJnu><qrPXatQ>6</hVWSerE></rcCUVaTiUkDD><SBRumgSRUfA JWhgyqFLl="0789-38-22P94:90:54"/><YWEDLxgCpNao mNqKBwECJ="5359-07-60m73:08:22"/><MTgxiOhHdfX mJYpYGUlh="6787-39-09o37:32:86"/><ZGlSLveXaMGh aGOcvTXPn="9436-24-22A51:43:94"/></jZgWyXtKUx></KZgGTwvMAhXgDKJS>      "#;
 
     fn bench_classify_fn(b: &mut Bencher, classify_fn: unsafe fn(input: &[u8], chars: &mut Vec<u8>, positions: &mut Vec<usize>)) {
-        let input = SliceDeque::from(&SAMPLE_XML[..]);
+        let input = super::tests::aligned(SAMPLE_XML);
         let mut chars = Vec::new();
         let mut positions = Vec::new();
 

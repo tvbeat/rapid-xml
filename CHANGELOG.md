@@ -1,3 +1,12 @@
+## Unreleased
+
+ * Replaced `slice-deque` (unmaintained, RUSTSEC-2021-0047) with a small aligned buffer.
+ * The parser no longer reads into uninitialized memory.
+ * Replaced `twoway` (deprecated) with `memchr`.
+ * Replaced `paste` (unmaintained) with `pastey`.
+ * Updated `num_enum` to 0.7, which no longer depends on the unmaintained `derivative`.
+ * Requires Rust 1.87 or newer.
+
 ## 0.2.3
 
  * Performance improvements in parser and tree deserializer.

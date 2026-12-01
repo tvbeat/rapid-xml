@@ -17,3 +17,5 @@ extern crate test;
 pub mod de;
 pub mod tree;
 pub mod parser;
+
+mod aligned_buf;

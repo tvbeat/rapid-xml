@@ -3,6 +3,7 @@ name = "rapid-xml"
 version = "0.2.5"
 authors = ["Michal Srb <michalsrb@gmail.com>"]
 edition = "2021"
+rust-version = "1.87"
 license = "MIT"
 description = "XML parser with focus on speed and deserialization to serde"
 homepage = "https://github.com/tvbeat/rapid-xml"
@@ -19,13 +20,13 @@ include = [
 [dependencies]
 btoi = "0.4.2"
 tuple_utils = "0.3.0"
-paste = "1.0.3"
+pastey = "0.2.3"
 multiversion = "0.6.1"
 serde = "1.0.117"
-slice-deque = "0.3.0"
-twoway = "0.2.1"
+bytemuck = { version = "1.23.2", features = ["derive"] }
+memchr = "2.7"
 inlinable_string = "0.1.12"
-num_enum = "0.5.1"
+num_enum = "0.7.6"
 
 [dev-dependencies]
 serde_derive = "1.0.117"
