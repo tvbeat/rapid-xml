@@ -70,7 +70,7 @@
 use std::arch::x86_64::*;
 use std::collections::VecDeque;
 use std::fmt::Display;
-use std::intrinsics::transmute;
+use std::mem::transmute;
 use std::io::Read;
 use std::ops::Range;
 use std::str::Utf8Error;
@@ -1440,7 +1440,7 @@ impl<R: Read> Parser<R> {
 
     /// Peek the next `Event`
     #[inline]
-    pub fn peek(&mut self) -> Result<Event, ParseError> {
+    pub fn peek(&mut self) -> Result<Event<'_>, ParseError> {
         while self.events.is_empty() {
             if self.reached_eof {
                 return Ok(Event::eof());
@@ -1459,7 +1459,7 @@ impl<R: Read> Parser<R> {
 
     /// Retrieve next `Event`
     #[inline]
-    pub fn next(&mut self) -> Result<Event, ParseError> {
+    pub fn next(&mut self) -> Result<Event<'_>, ParseError> {
         while self.events.is_empty() {
             if self.reached_eof {
                 return self.eof_transition();
@@ -1500,7 +1500,7 @@ impl<R: Read> Parser<R> {
     }
 
     #[cold]
-    fn eof_transition(&mut self) -> Result<Event, ParseError> {
+    fn eof_transition(&mut self) -> Result<Event<'_>, ParseError> {
         match self.state.state {
             // TODO: We may want to emit the last text as actual text event instead.
             State::Outside | State::InText => Ok(Event::eof()),
